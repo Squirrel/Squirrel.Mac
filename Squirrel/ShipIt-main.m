@@ -92,10 +92,19 @@ static void drainMachServicePort(const char *serviceName) {
 static RACSignal *waitForTerminationIfNecessary(SQRLShipItRequest *request) {
 	return [[RACSignal
 		defer:^{
-			if (request.bundleIdentifier == nil) return [RACSignal empty];
+			if (request.bundleIdentifier == nil && request.processIdentifier <= 0) return [RACSignal empty];
 
-			SQRLTerminationListener *listener = [[SQRLTerminationListener alloc] initWithURL:request.targetBundleURL bundleIdentifier:request.bundleIdentifier];
-			return [listener waitForTermination];
+			// A privileged ShipIt runs in the system launchd domain, where
+			// Launch Services does not list the user's applications, so the
+			// bundle identifier lookup alone finds nothing and the install
+			// would proceed under the running application. The requesting
+			// process identifier is watched directly as well.
+			SQRLTerminationListener *listener = [[SQRLTerminationListener alloc] initWithURL:request.targetBundleURL bundleIdentifier:request.bundleIdentifier processIdentifier:request.processIdentifier];
+			return [[listener
+				waitForTermination]
+				doNext:^(id instance) {
+					NSLog(@"Waiting for %@ to terminate before installing", instance);
+				}];
 		}]
 		setNameWithFormat:@"waitForTerminationIfNecessary"];
 }

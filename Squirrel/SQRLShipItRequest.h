@@ -71,12 +71,18 @@ extern NSString * const SQRLShipItRequestPropertyErrorKey;
 // bundleIdentifier        - The bundle identifier that the installer should
 //                           wait for instances of to terminate before
 //                           installing. Can be nil.
+// processIdentifier       - The process that requested the update, which the
+//                           installer waits for before installing even when
+//                           Launch Services cannot see it. Pass 0 for none.
 // launchAfterInstallation - Whether the updated application should be launched
 //                           after installation.
 // useUpdateBundleName     - Should the target use the update bundle's name?
 //
 // Returns a request which can be written to disk for ShipIt to read and
 // perform.
+- (instancetype)initWithUpdateBundleURL:(NSURL *)updateBundleURL targetBundleURL:(NSURL *)targetBundleURL bundleIdentifier:(NSString *)bundleIdentifier processIdentifier:(pid_t)processIdentifier launchAfterInstallation:(BOOL)launchAfterInstallation useUpdateBundleName:(BOOL)useUpdateBundleName;
+
+// Convenience initialiser with no requesting process identifier.
 - (instancetype)initWithUpdateBundleURL:(NSURL *)updateBundleURL targetBundleURL:(NSURL *)targetBundleURL bundleIdentifier:(NSString *)bundleIdentifier launchAfterInstallation:(BOOL)launchAfterInstallation useUpdateBundleName:(BOOL)useUpdateBundleName;
 
 // The URL to the downloaded update's app bundle.
@@ -90,6 +96,15 @@ extern NSString * const SQRLShipItRequestPropertyErrorKey;
 // If not nil, the installer will wait for applications matching this identifier
 // (and `targetBundleURL`) to terminate before continuing.
 @property (nonatomic, copy, readonly) NSString *bundleIdentifier;
+
+// The process identifier of the application that requested the update, or 0.
+//
+// If non-zero, the installer waits for this process to exit before continuing,
+// provided it is still running from `targetBundleURL`. This covers a
+// privileged ShipIt, running in the system launchd domain, where
+// `NSRunningApplication` does not list the user's applications and the
+// `bundleIdentifier` wait finds nothing.
+@property (nonatomic, assign, readonly) pid_t processIdentifier;
 
 // Whether to launch the application after an update is successfully installed.
 @property (nonatomic, assign, readonly) BOOL launchAfterInstallation;
