@@ -67,6 +67,49 @@ it(@"should write and read state to disk", ^{
 	expect(readRequest).to(equal(request));
 });
 
+it(@"should default to no process identifier", ^{
+	expect(@(request.processIdentifier)).to(equal(@0));
+});
+
+it(@"should round-trip a process identifier through disk", ^{
+	SQRLShipItRequest *pidRequest = [[SQRLShipItRequest alloc] initWithUpdateBundleURL:request.updateBundleURL targetBundleURL:request.targetBundleURL bundleIdentifier:@"com.github.Squirrel.TestApplication" processIdentifier:12345 launchAfterInstallation:NO useUpdateBundleName:NO];
+	expect(@(pidRequest.processIdentifier)).to(equal(@12345));
+
+	NSError *error;
+	BOOL success = [[pidRequest writeUsingURL:directoryManager.shipItStateURL] waitUntilCompleted:&error];
+	expect(@(success)).to(beTruthy());
+	expect(error).to(beNil());
+
+	SQRLShipItRequest *readRequest = [[SQRLShipItRequest readUsingURL:directoryManager.shipItStateURL] firstOrDefault:nil success:&success error:&error];
+	expect(@(success)).to(beTruthy());
+	expect(error).to(beNil());
+
+	expect(readRequest).to(equal(pidRequest));
+	expect(@(readRequest.processIdentifier)).to(equal(@12345));
+});
+
+it(@"should read a request written without a process identifier", ^{
+	// A state file left by an older Squirrel has no processIdentifier key.
+	NSDictionary *legacyJSON = @{
+		@"updateBundleURL": request.updateBundleURL.absoluteString,
+		@"targetBundleURL": request.targetBundleURL.absoluteString,
+		@"launchAfterInstallation": @NO,
+		@"useUpdateBundleName": @NO,
+	};
+	NSURL *stateURL = [self.temporaryDirectoryURL URLByAppendingPathComponent:@"legacy-state"];
+	NSData *data = [NSJSONSerialization dataWithJSONObject:legacyJSON options:0 error:NULL];
+	expect(@([data writeToURL:stateURL atomically:YES])).to(beTruthy());
+
+	NSError *error;
+	BOOL success = NO;
+	SQRLShipItRequest *readRequest = [[SQRLShipItRequest readUsingURL:[RACSignal return:stateURL]] firstOrDefault:nil success:&success error:&error];
+	expect(@(success)).to(beTruthy());
+	expect(error).to(beNil());
+	expect(readRequest).notTo(beNil());
+	expect(@(readRequest.processIdentifier)).to(equal(@0));
+	expect(readRequest.bundleIdentifier).to(beNil());
+});
+
 it(@"should fail gracefully with archives encoding a different class", ^{
 	NSURL *archiveLocation = [self.temporaryDirectoryURL URLByAppendingPathComponent:@"archive"];
 
