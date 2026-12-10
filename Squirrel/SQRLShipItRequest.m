@@ -10,6 +10,7 @@
 
 #import <ReactiveObjC/EXTKeyPathCoding.h>
 #import <ReactiveObjC/EXTScope.h>
+#import <ReactiveObjC/RACCompoundDisposable.h>
 #import <ReactiveObjC/RACDisposable.h>
 #import <ReactiveObjC/RACSignal+Operations.h>
 #import <ReactiveObjC/RACScheduler.h>
@@ -93,11 +94,10 @@ NSString * const SQRLShipItRequestPropertyErrorKey = @"SQRLShipItRequestProperty
 		self.earlyStaging == request.earlyStaging;
 }
 
-static int openStateDirectory(NSURL *directoryURL) {
-	int dirFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-	if (geteuid() == 0) {
-		dirFlags |= O_NOFOLLOW_ANY;
-	}
+static int openStateDirectory(NSURL *directoryURL, BOOL rejectAncestorSymlinks) {
+	// O_NOFOLLOW_ANY already rejects leaf symlinks, and XNU rejects combining
+	// O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL.
+	int dirFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | (rejectAncestorSymlinks ? O_NOFOLLOW_ANY : O_NOFOLLOW);
 	return open(directoryURL.path.fileSystemRepresentation, dirFlags);
 }
 
@@ -109,7 +109,7 @@ static int openStateDirectory(NSURL *directoryURL) {
 + (void)removePreparationStatusForStateURL:(NSURL *)stateURL {
 	if (stateURL == nil) return;
 	NSURL *preparedURL = [self preparationStatusURLForStateURL:stateURL];
-	int dirfd = openStateDirectory(preparedURL.URLByDeletingLastPathComponent);
+	int dirfd = openStateDirectory(preparedURL.URLByDeletingLastPathComponent, geteuid() == 0);
 	if (dirfd < 0) return;
 	unlinkat(dirfd, preparedURL.lastPathComponent.fileSystemRepresentation, 0);
 	close(dirfd);
@@ -260,6 +260,10 @@ static int openStateDirectory(NSURL *directoryURL) {
 }
 
 - (BOOL)writePreparationData:(NSData *)data toURL:(NSURL *)URL error:(NSError **)errorRef {
+	return [self writePreparationData:data toURL:URL rejectAncestorSymlinks:(geteuid() == 0) error:errorRef];
+}
+
+- (BOOL)writePreparationData:(NSData *)data toURL:(NSURL *)URL rejectAncestorSymlinks:(BOOL)rejectAncestorSymlinks error:(NSError **)errorRef {
 	NSURL *parentURL = URL.URLByDeletingLastPathComponent;
 	NSString *fileName = URL.lastPathComponent;
 
@@ -268,7 +272,7 @@ static int openStateDirectory(NSURL *directoryURL) {
 	// privileged), create a fresh mode-0644 temporary file with O_NOFOLLOW,
 	// and renameat() within the opened directory descriptor so symlinks are
 	// never followed.
-	int dirfd = openStateDirectory(parentURL);
+	int dirfd = openStateDirectory(parentURL, rejectAncestorSymlinks);
 	if (dirfd < 0) {
 		if (errorRef != NULL) *errorRef = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
 		return NO;
@@ -343,10 +347,13 @@ static int openStateDirectory(NSURL *directoryURL) {
 }
 
 - (RACSignal *)waitForPreparationUsingURL:(RACSignal *)stateURL {
+	return [self waitForPreparationUsingURL:stateURL timeout:300];
+}
+
+- (RACSignal *)waitForPreparationUsingURL:(RACSignal *)stateURL timeout:(NSTimeInterval)timeout {
 	NSParameterAssert(stateURL != nil);
 
-	RACScheduler *scheduler = [RACScheduler scheduler];
-	return [[[stateURL
+	RACSignal *preparation = [[stateURL
 		flattenMap:^(NSURL *URL) {
 			NSURL *preparedURL = [SQRLShipItRequest preparationStatusURLForStateURL:URL];
 			RACSignal *preparedURLSignal = [RACSignal return:preparedURL];
@@ -363,8 +370,64 @@ static int openStateDirectory(NSURL *directoryURL) {
 				}]
 				take:1];
 		}]
-		take:1]
-		timeout:300 onScheduler:scheduler];
+		take:1];
+
+	// Use a monotonic dispatch_time timer instead of RACSignal -timeout:, which
+	// schedules with dispatch_walltime and fires immediately on wake if the
+	// machine sleeps while ShipIt is paused.
+	return [[RACSignal createSignal:^ RACDisposable * (id<RACSubscriber> subscriber) {
+		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+		dispatch_queue_t queue = dispatch_queue_create("com.github.Squirrel.preparationTimeout", attr);
+
+		RACCompoundDisposable *disposable = [RACCompoundDisposable compoundDisposable];
+		__block BOOL finished = NO;
+
+		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+		if (timer != nil) {
+			int64_t timeoutNs = (int64_t)(MAX(timeout, 0.0) * NSEC_PER_SEC);
+			uint64_t leewayNs = (uint64_t)(MIN(MAX(timeout / 10.0, 0.05), 5.0) * NSEC_PER_SEC);
+			dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, timeoutNs), DISPATCH_TIME_FOREVER, leewayNs);
+			dispatch_source_set_event_handler(timer, ^{
+				if (finished) return;
+				finished = YES;
+				[disposable dispose];
+				[subscriber sendError:[NSError errorWithDomain:RACSignalErrorDomain code:RACSignalErrorTimedOut userInfo:nil]];
+			});
+			dispatch_resume(timer);
+			[disposable addDisposable:[RACDisposable disposableWithBlock:^{
+				dispatch_source_cancel(timer);
+			}]];
+		}
+
+		RACDisposable *subscription = [preparation subscribeNext:^(id x) {
+			dispatch_async(queue, ^{
+				if (finished) return;
+				[subscriber sendNext:x];
+			});
+		} error:^(NSError *error) {
+			dispatch_async(queue, ^{
+				if (finished) return;
+				finished = YES;
+				[disposable dispose];
+				[subscriber sendError:error];
+			});
+		} completed:^{
+			dispatch_async(queue, ^{
+				if (finished) return;
+				finished = YES;
+				[disposable dispose];
+				[subscriber sendCompleted];
+			});
+		}];
+		[disposable addDisposable:subscription];
+
+		return [RACDisposable disposableWithBlock:^{
+			dispatch_async(queue, ^{
+				finished = YES;
+				[disposable dispose];
+			});
+		}];
+	}] setNameWithFormat:@"%@ -waitForPreparationUsingURL: %@", self, stateURL];
 }
 
 + (NSValueTransformer *)updateBundleURLJSONTransformer {

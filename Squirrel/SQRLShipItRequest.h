@@ -127,5 +127,6 @@ extern NSString * const SQRLShipItRequestPropertyErrorKey;
 // The result is a readiness notification, never an installation trust anchor.
 - (RACSignal *)writePreparationResult:(NSError *)error usingURL:(RACSignal *)stateURL;
 - (RACSignal *)waitForPreparationUsingURL:(RACSignal *)stateURL;
+- (RACSignal *)waitForPreparationUsingURL:(RACSignal *)stateURL timeout:(NSTimeInterval)timeout;
 
 @end

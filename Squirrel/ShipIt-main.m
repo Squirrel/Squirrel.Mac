@@ -13,6 +13,7 @@
 #import <ReactiveObjC/RACCommand.h>
 #import <ReactiveObjC/RACSignal+Operations.h>
 #import <ReactiveObjC/RACScheduler.h>
+#import <ReactiveObjC/RACTargetQueueScheduler.h>
 
 #include <spawn.h>
 #include <sys/wait.h>
@@ -131,7 +132,9 @@ static void installRequest(NSURL *stateURL, NSString *applicationIdentifier) {
 			// before preparing this launch's candidate.
 			[SQRLShipItRequest removePreparationStatusForStateURL:stateURL];
 
-			RACScheduler *preparationScheduler = [RACScheduler schedulerWithPriority:RACSchedulerPriorityLow];
+			dispatch_queue_attr_t queueAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+			dispatch_queue_t preparationQueue = dispatch_queue_create("com.github.Squirrel.ShipIt.preparation", queueAttr);
+			RACScheduler *preparationScheduler = [[RACTargetQueueScheduler alloc] initWithName:@"com.github.Squirrel.ShipIt.preparation" targetQueue:preparationQueue];
 			RACSignal *requests = [[[[[[SQRLShipItRequest watchDirectoryAtURL:stateURL.URLByDeletingLastPathComponent]
 				deliverOn:preparationScheduler]
 				flattenMap:^(id _) {

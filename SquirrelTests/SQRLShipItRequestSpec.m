@@ -16,8 +16,14 @@
 
 #import "QuickSpec+SQRLFixtures.h"
 
+#import <limits.h>
+#import <stdlib.h>
 #import <sys/stat.h>
 #import <unistd.h>
+
+@interface SQRLShipItRequest (SQRLTestingHooks)
+- (BOOL)writePreparationData:(NSData *)data toURL:(NSURL *)URL rejectAncestorSymlinks:(BOOL)rejectAncestorSymlinks error:(NSError **)errorRef;
+@end
 
 QuickSpecBegin(SQRLShipItRequestSpec)
 
@@ -258,6 +264,74 @@ describe(@"preparation status", ^{
 		__block NSError *error = nil;
 		expect(@([[request waitForPreparationUsingURL:location] asynchronouslyWaitUntilCompleted:&error])).to(beTruthy());
 		expect(error).to(beNil());
+	});
+
+	it(@"should write preparation status with O_NOFOLLOW_ANY on a canonical path and reject ancestor or leaf symlinks", ^{
+		char resolvedTempPath[PATH_MAX];
+		BOOL resolved = (realpath(self.temporaryDirectoryURL.path.fileSystemRepresentation, resolvedTempPath) != NULL);
+		expect(@(resolved)).to(beTruthy());
+		NSURL *canonicalTempDir = [NSURL fileURLWithPath:[NSFileManager.defaultManager stringWithFileSystemRepresentation:resolvedTempPath length:strlen(resolvedTempPath)] isDirectory:YES];
+		NSURL *realDirURL = [canonicalTempDir URLByAppendingPathComponent:@"privileged-real-dir" isDirectory:YES];
+		NSURL *nestedRealDirURL = [realDirURL URLByAppendingPathComponent:@"nested" isDirectory:YES];
+		expect(@([NSFileManager.defaultManager createDirectoryAtURL:nestedRealDirURL withIntermediateDirectories:YES attributes:nil error:NULL])).to(beTruthy());
+
+		NSData *payload = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+		NSURL *canonicalPreparedURL = [nestedRealDirURL URLByAppendingPathComponent:@"ShipItState.plist.prepared"];
+		NSError *error = nil;
+		BOOL written = [request writePreparationData:payload toURL:canonicalPreparedURL rejectAncestorSymlinks:YES error:&error];
+		expect(@(written)).to(beTruthy());
+		expect(error).to(beNil());
+		struct stat preparedStat = {0};
+		int preparedStatResult = lstat(canonicalPreparedURL.path.fileSystemRepresentation, &preparedStat);
+		expect(@(preparedStatResult)).to(equal(@0));
+		expect(@(preparedStat.st_mode & 0777)).to(equal(@0644));
+
+		// Ancestor symlink must be rejected with ELOOP (not EINVAL).
+		NSURL *ancestorSymlinkURL = [canonicalTempDir URLByAppendingPathComponent:@"privileged-ancestor-link" isDirectory:YES];
+		expect(@(symlink(realDirURL.path.fileSystemRepresentation, ancestorSymlinkURL.path.fileSystemRepresentation))).to(equal(@0));
+		NSURL *throughAncestorURL = [[ancestorSymlinkURL URLByAppendingPathComponent:@"nested" isDirectory:YES] URLByAppendingPathComponent:@"ShipItState.plist.prepared"];
+		error = nil;
+		written = [request writePreparationData:payload toURL:throughAncestorURL rejectAncestorSymlinks:YES error:&error];
+		expect(@(written)).to(beFalsy());
+		expect(error.domain).to(equal(NSPOSIXErrorDomain));
+		expect(@(error.code)).to(equal(@(ELOOP)));
+
+		// Leaf parent symlink must also be rejected with ELOOP.
+		NSURL *leafSymlinkURL = [canonicalTempDir URLByAppendingPathComponent:@"privileged-leaf-link" isDirectory:YES];
+		expect(@(symlink(nestedRealDirURL.path.fileSystemRepresentation, leafSymlinkURL.path.fileSystemRepresentation))).to(equal(@0));
+		NSURL *throughLeafURL = [leafSymlinkURL URLByAppendingPathComponent:@"ShipItState.plist.prepared"];
+		error = nil;
+		written = [request writePreparationData:payload toURL:throughLeafURL rejectAncestorSymlinks:YES error:&error];
+		expect(@(written)).to(beFalsy());
+		expect(error.domain).to(equal(NSPOSIXErrorDomain));
+		expect(@(error.code)).to(equal(@(ELOOP)));
+	});
+
+	it(@"should time out with RACSignalErrorTimedOut via the monotonic timer and ignore late acknowledgments", ^{
+		NSURL *stateURL = [self.temporaryDirectoryURL URLByAppendingPathComponent:@"ShipItState.plist"];
+		RACSignal *location = [RACSignal return:stateURL];
+
+		__block NSUInteger nextCount = 0;
+		__block NSError *receivedError = nil;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		[[request waitForPreparationUsingURL:location timeout:0.2] subscribeNext:^(id _) {
+			nextCount++;
+		} error:^(NSError *error) {
+			receivedError = error;
+			dispatch_semaphore_signal(done);
+		} completed:^{
+			dispatch_semaphore_signal(done);
+		}];
+
+		expect(@(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(SQRLLongTimeout * NSEC_PER_SEC))))).to(equal(@0));
+		expect(receivedError).notTo(beNil());
+		expect(receivedError.domain).to(equal(RACSignalErrorDomain));
+		expect(@(receivedError.code)).to(equal(@(RACSignalErrorTimedOut)));
+		expect(@(nextCount)).to(equal(@0));
+
+		expect(@([[request writePreparationResult:nil usingURL:location] waitUntilCompleted:NULL])).to(beTruthy());
+		[NSThread sleepForTimeInterval:0.1];
+		expect(@(nextCount)).to(equal(@0));
 	});
 });
 
