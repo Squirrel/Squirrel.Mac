@@ -14,6 +14,8 @@
 #import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <launch.h>
+#import <limits.h>
+#import <stdlib.h>
 #import "SQRLAuthorization.h"
 
 NSString * const SQRLShipItLauncherErrorDomain = @"SQRLShipItLauncherErrorDomain";
@@ -64,8 +66,19 @@ const NSInteger SQRLShipItLauncherErrorCouldNotStartService = 1;
 			// We need to pass the path to ShipIt rather than having ShipIt
 			// calculate the path itself. This is because ShipIt may run as a
 			// different user if it had to escalate to be able to replace the
-			// bundle.
-			[arguments addObject:shipItStateURL.path];
+			// bundle. Use realpath() rather than URLByResolvingSymlinksInPath
+			// (which strips /private and leaves /var or /tmp as symlinks that
+			// O_NOFOLLOW_ANY rejects).
+			NSURL *stateDirURL = shipItStateURL.URLByDeletingLastPathComponent;
+			char resolvedStateDir[PATH_MAX];
+			NSString *resolvedStatePath = nil;
+			if (realpath(stateDirURL.path.fileSystemRepresentation, resolvedStateDir) != NULL) {
+				NSString *dirPath = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolvedStateDir length:strlen(resolvedStateDir)];
+				resolvedStatePath = [dirPath stringByAppendingPathComponent:shipItStateURL.lastPathComponent];
+			} else {
+				resolvedStatePath = shipItStateURL.URLByResolvingSymlinksInPath.path;
+			}
+			[arguments addObject:resolvedStatePath];
 
 			jobDict[@(LAUNCH_JOBKEY_PROGRAMARGUMENTS)] = arguments;
 			jobDict[@(LAUNCH_JOBKEY_STANDARDOUTPATH)] = stdoutURL.path;
